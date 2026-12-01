@@ -171,6 +171,87 @@ class VendorOtherPaymentController extends Controller
         return $this->payerReport($request);
     }
 
+    public function storeStaffPayerPayment(Request $request)
+    {
+        $this->ensureStaffAccess($request);
+
+        return $this->store($request);
+    }
+
+    public function updatePayerPayment(Request $request, VendorOtherPayment $payment)
+    {
+        $this->ensureStaffAccess($request);
+        abort_unless($this->isPayerReportPayment($payment), 404);
+
+        $validated = $request->validate([
+            'payer_name' => ['required', 'string', 'max:255'],
+            'payer_type' => ['required', Rule::in(['Walk in Vendor', 'Driver'])],
+            'payment_type' => ['required', Rule::in(array_merge(
+                self::WALK_IN_PAYMENT_TYPES,
+                self::CERTIFICATE_PAYMENT_TYPES
+            ))],
+            'or_number' => ['required', 'string', 'max:100'],
+            'amount' => ['required', 'numeric', 'min:0.01', 'max:9999999999.99'],
+            'payment_date' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'status' => ['required', Rule::in(['paid', 'void'])],
+        ]);
+
+        $allowedPayerTypes = $validated['payment_type'] === 'certification'
+            ? ['Driver', 'Walk in Vendor']
+            : ['Walk in Vendor'];
+        if (! in_array($validated['payer_type'], $allowedPayerTypes, true)) {
+            throw ValidationException::withMessages([
+                'payer_type' => 'The selected payment type is not available for this payer type.',
+            ]);
+        }
+
+        $payment->update($validated);
+
+        return response()->json([
+            'message' => 'Payment updated successfully.',
+            'payment' => [
+                'id' => $payment->id,
+                'payer_name' => $payment->payer_name,
+                'payer_type' => $payment->payer_type,
+                'payment_type' => $payment->payment_type,
+                'or_number' => $payment->or_number,
+                'amount' => $payment->amount,
+                'payment_date' => $payment->payment_date->toDateString(),
+                'status' => $payment->status,
+            ],
+        ]);
+    }
+
+    public function destroyPayerPayment(Request $request, VendorOtherPayment $payment)
+    {
+        $this->ensureStaffAccess($request);
+        abort_unless($this->isPayerReportPayment($payment), 404);
+
+        $payment->delete();
+
+        return response()->json([
+            'message' => 'Payment deleted successfully.',
+        ]);
+    }
+
+    private function isPayerReportPayment(VendorOtherPayment $payment): bool
+    {
+        $paymentTypes = array_merge(
+            self::WALK_IN_PAYMENT_TYPES,
+            self::CERTIFICATE_PAYMENT_TYPES
+        );
+
+        return $payment->vendor_id === null
+            && in_array($payment->payment_type, $paymentTypes, true)
+            && ($payment->payer_type === null
+                || in_array($payment->payer_type, ['Walk in Vendor', 'Driver'], true));
+    }
+
+    private function ensureStaffAccess(Request $request): void
+    {
+        abort_unless($request->user()?->role === 'staff', 403, 'Staff access is required.');
+    }
+
     public function eligibility(Request $request)
     {
         $validated = $request->validate([
@@ -245,15 +326,15 @@ class VendorOtherPaymentController extends Controller
         foreach ($validated['payments'] as $index => $payment) {
             $isWalkInPayment = in_array($payment['payment_type'], self::WALK_IN_PAYMENT_TYPES, true);
             $isCertificatePayment = in_array($payment['payment_type'], self::CERTIFICATE_PAYMENT_TYPES, true);
-            $expectedPayerType = $isWalkInPayment
-                ? 'Walk in Vendor'
+            $allowedPayerTypes = $isWalkInPayment
+                ? ['Walk in Vendor']
                 : ($isCertificatePayment
-                    ? (empty($payment['vendor_id']) ? 'Driver' : 'Vendor')
-                    : 'Vendor');
+                    ? (empty($payment['vendor_id']) ? ['Driver', 'Walk in Vendor'] : ['Vendor'])
+                    : ['Vendor']);
 
-            if ($payment['payer_type'] !== $expectedPayerType) {
+            if (! in_array($payment['payer_type'], $allowedPayerTypes, true)) {
                 throw ValidationException::withMessages([
-                    "payments.{$index}.payer_type" => "The selected payment type requires payer type {$expectedPayerType}.",
+                    "payments.{$index}.payer_type" => 'The selected payment type is not available for this payer type.',
                 ]);
             }
 
@@ -264,10 +345,10 @@ class VendorOtherPaymentController extends Controller
                 ]);
             }
 
-            if (($isWalkInPayment || ($isCertificatePayment && $payment['payer_type'] === 'Driver'))
+            if (($isWalkInPayment || ($isCertificatePayment && $payment['payer_type'] !== 'Vendor'))
                 && empty(trim($payment['payer_name'] ?? ''))) {
                 throw ValidationException::withMessages([
-                    "payments.{$index}.payer_name" => $isCertificatePayment
+                    "payments.{$index}.payer_name" => $isCertificatePayment && $payment['payer_type'] === 'Driver'
                         ? "The driver's name is required for certificate issuance."
                         : 'A payer name is required for walk-in payments.',
                 ]);

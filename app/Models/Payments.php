@@ -15,6 +15,7 @@ class Payments extends Model
         'event_vendor_id',
         'payment_type',
         'amount',
+        'electricity_amount',
         'or_number',
         'payment_date',
         'missed_days',
@@ -26,6 +27,7 @@ class Payments extends Model
 
     protected $casts = [
         'amount' => 'decimal:2',
+        'electricity_amount' => 'decimal:2',
         'payment_date' => 'datetime',
         'missed_days' => 'integer',
         'advance_days' => 'integer',

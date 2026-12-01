@@ -130,6 +130,37 @@ class CollectorAccountController extends Controller
     }
 
     /**
+     * Update a managed account's role.
+     */
+    public function updateRole(Request $request, User $user)
+    {
+        $this->ensureAdmin($request);
+
+        abort_unless(
+            in_array($user->role, self::MANAGED_ROLES, true),
+            404
+        );
+
+        $validated = $request->validate([
+            'role' => [
+                'required',
+                Rule::in(self::MANAGED_ROLES),
+            ],
+        ]);
+
+        $user->role = $validated['role'];
+        $user->save();
+
+        return response()->json([
+            'message' => 'Account role updated successfully.',
+            'user' => $this->accountData(
+                $user,
+                $this->defaultPassword()
+            ),
+        ]);
+    }
+
+    /**
      * Reset account password to the default password.
      */
     public function resetDefaultPassword(

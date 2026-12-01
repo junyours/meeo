@@ -44,6 +44,7 @@ use App\Http\Controllers\VendorQrCodeController;
 use App\Http\Controllers\VendorPaymentCalendarController;
 use App\Http\Controllers\VendorPaymentController;
 use App\Http\Controllers\VendorOtherPaymentController;
+use App\Http\Controllers\WharfPaymentController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -103,6 +104,14 @@ Route::middleware('auth:sanctum')->prefix('staff')->group(function () {
     Route::put('/stall-rate-changes/{historyId}', [StallRateHistoryController::class, 'updateStaffRateChange']);
 });
 
+Route::middleware('auth:sanctum')->prefix('staff/wharf-payments')->group(function () {
+    Route::get('/', [WharfPaymentController::class, 'index']);
+    Route::get('/suggestions', [WharfPaymentController::class, 'suggestions']);
+    Route::post('/', [WharfPaymentController::class, 'store']);
+    Route::put('/{wharfPayment}', [WharfPaymentController::class, 'update']);
+    Route::delete('/{wharfPayment}', [WharfPaymentController::class, 'destroy']);
+});
+
 
 // 🔑 AuthController (Login / Register / Logout)
 Route::post('/register', [LoginController::class, 'register']);
@@ -113,6 +122,7 @@ Route::middleware('auth:sanctum')->post('/logout', [LoginController::class, 'log
 Route::middleware('auth:sanctum')->prefix('admin/collector-accounts')->group(function () {
     Route::get('/', [CollectorAccountController::class, 'index']);
     Route::post('/', [CollectorAccountController::class, 'store']);
+    Route::put('/{user}/role', [CollectorAccountController::class, 'updateRole']);
     Route::post('/{user}/reset-default-password', [CollectorAccountController::class, 'resetDefaultPassword']);
 });
 
@@ -254,6 +264,9 @@ Route::middleware('auth:sanctum')->prefix('vendor-other-payments')->group(functi
     Route::get('/report', [VendorOtherPaymentController::class, 'report']);
     Route::get('/admin/payer-report', [VendorOtherPaymentController::class, 'adminPayerReport']);
     Route::get('/staff/payer-report', [VendorOtherPaymentController::class, 'staffPayerReport']);
+    Route::post('/staff/payments', [VendorOtherPaymentController::class, 'storeStaffPayerPayment']);
+    Route::put('/staff/payments/{payment}', [VendorOtherPaymentController::class, 'updatePayerPayment']);
+    Route::delete('/staff/payments/{payment}', [VendorOtherPaymentController::class, 'destroyPayerPayment']);
     Route::get('/eligibility', [VendorOtherPaymentController::class, 'eligibility']);
     Route::post('/', [VendorOtherPaymentController::class, 'store']);
 });

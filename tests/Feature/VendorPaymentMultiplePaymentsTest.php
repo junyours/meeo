@@ -73,4 +73,21 @@ class VendorPaymentMultiplePaymentsTest extends TestCase
             ->assertUnprocessable()
             ->assertJsonMissingValidationErrors('payments.0.payment_date');
     }
+
+    public function test_it_rejects_a_negative_electricity_amount(): void
+    {
+        Sanctum::actingAs(new User);
+        Carbon::setTestNow('2026-10-27 10:00:00');
+
+        $this->postJson('/api/vendor-payments/multiple', [
+            'payments' => [[
+                'payment_date' => '2026-10-27',
+                'or_number' => 'OR-123',
+                'amount' => 100,
+                'electricity_amount' => -1,
+            ]],
+        ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('payments.0.electricity_amount');
+    }
 }

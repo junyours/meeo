@@ -196,6 +196,7 @@ class VendorPaymentController extends Controller
                     'id' => $payment->id,
                     'payment_date' => $payment->payment_date,
                     'amount' => $payment->amount,
+                    'electricity_amount' => $payment->electricity_amount,
                     'payment_type' => $payment->payment_type,
                     'missed_days' => $payment->missed_days,
                     'advance_days' => $payment->advance_days,
@@ -231,6 +232,8 @@ class VendorPaymentController extends Controller
             'rental_ids.*' => 'exists:rented,id',
             'amounts' => 'required|array',
             'amounts.*' => 'required|numeric|min:1',
+            'electricity_amounts' => 'nullable|array',
+            'electricity_amounts.*' => 'nullable|numeric|min:0|max:99999999.99',
             'payment_types' => 'required|array',
             'payment_types.*' => 'required|in:partial,fully paid,advance,daily',
             'advance_days' => 'nullable|array',
@@ -241,8 +244,9 @@ class VendorPaymentController extends Controller
 
         $rentalIds = $request->input('rental_ids');
         $amounts = $request->input('amounts');
+        $electricityAmounts = array_values($request->input('electricity_amounts') ?? []);
         $paymentTypes = $request->input('payment_types');
-        $advanceDays = $request->input('advance_days', []);
+        $advanceDays = array_values($request->input('advance_days') ?? []);
         $paymentDate = Carbon::parse($request->input('payment_date'));
         $now = now();
         $orNumber = $request->input('or_number');
@@ -252,10 +256,21 @@ class VendorPaymentController extends Controller
             ->keyBy('id');
         $results = [];
 
+        if (count($rentalIds) !== count($amounts)
+            || count($rentalIds) !== count($paymentTypes)
+            || ($electricityAmounts !== [] && count($rentalIds) !== count($electricityAmounts))
+            || ($advanceDays !== [] && count($rentalIds) !== count($advanceDays))) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Each selected stall must have matching payment details.',
+            ], 422);
+        }
+
         foreach ($rentalIds as $index => $rentalId) {
             $amount = $amounts[$index];
             $paymentType = $paymentTypes[$index];
             $frontendAdvanceDays = $advanceDays[$index] ?? null;
+            $electricityAmount = $electricityAmounts[$index] ?? 0;
             $rental = $rentals->get($rentalId);
 
             if (! $rental) {
@@ -289,7 +304,15 @@ class VendorPaymentController extends Controller
             }
 
             // Process payment using frontend advance days if provided
-            $result = $this->processPaymentForRental($rental, $amount, $paymentType, $paymentDate, $frontendAdvanceDays, $orNumber);
+            $result = $this->processPaymentForRental(
+                $rental,
+                $amount,
+                $paymentType,
+                $paymentDate,
+                $frontendAdvanceDays,
+                $orNumber,
+                $electricityAmount
+            );
             $results[] = $result;
         }
 
@@ -310,6 +333,7 @@ class VendorPaymentController extends Controller
             'payments.*.payment_date' => 'required|date_format:Y-m-d|before_or_equal:today',
             'payments.*.or_number' => 'required|string|max:50',
             'payments.*.amount' => 'required|numeric|min:0.01|max:99999999.99',
+            'payments.*.electricity_amount' => 'nullable|numeric|min:0|max:99999999.99',
         ]);
 
         if (! auth()->check()) {
@@ -341,13 +365,15 @@ class VendorPaymentController extends Controller
                 $paymentDate = trim((string) ($entry['payment_date'] ?? ''));
                 $orNumber = trim((string) ($entry['or_number'] ?? ''));
                 $amount = (float) ($entry['amount'] ?? 0);
+                $electricityAmount = (float) ($entry['electricity_amount'] ?? 0);
 
                 $duplicatePayment = Payments::where('vendor_id', $vendorId)
-                    ->where(function ($query) use ($orNumber, $paymentDate, $amount) {
+                    ->where(function ($query) use ($orNumber, $paymentDate, $amount, $electricityAmount) {
                         $query->whereRaw('LOWER(TRIM(or_number)) = ?', [strtolower(trim($orNumber))])
-                            ->orWhere(function ($nestedQuery) use ($paymentDate, $amount) {
+                            ->orWhere(function ($nestedQuery) use ($paymentDate, $amount, $electricityAmount) {
                                 $nestedQuery->whereDate('payment_date', $paymentDate)
-                                    ->where('amount', number_format($amount, 2, '.', ''));
+                                    ->where('amount', number_format($amount, 2, '.', ''))
+                                    ->where('electricity_amount', number_format($electricityAmount, 2, '.', ''));
                             });
                     })
                     ->first();
@@ -361,10 +387,15 @@ class VendorPaymentController extends Controller
                 $amountCents = (int) round($amount * 100);
                 $baseCents = intdiv($amountCents, $selectedRentals->count());
                 $remainingCents = $amountCents % $selectedRentals->count();
+                $electricityCents = (int) round($electricityAmount * 100);
+                $electricityBaseCents = intdiv($electricityCents, $selectedRentals->count());
+                $electricityRemainingCents = $electricityCents % $selectedRentals->count();
 
                 foreach ($selectedRentals->values() as $rentalIndex => $rental) {
                     $allocationCents = $baseCents + ($rentalIndex < $remainingCents ? 1 : 0);
-                    if ($allocationCents <= 0) {
+                    $electricityAllocationCents = $electricityBaseCents
+                        + ($rentalIndex < $electricityRemainingCents ? 1 : 0);
+                    if ($allocationCents <= 0 && $electricityAllocationCents <= 0) {
                         continue;
                     }
 
@@ -373,6 +404,7 @@ class VendorPaymentController extends Controller
                         'vendor_id' => $vendorId,
                         'payment_type' => 'daily',
                         'amount' => number_format($allocationCents / 100, 2, '.', ''),
+                        'electricity_amount' => number_format($electricityAllocationCents / 100, 2, '.', ''),
                         'or_number' => $orNumber,
                         'payment_date' => $paymentDate,
                         'missed_days' => 0,
@@ -781,7 +813,7 @@ class VendorPaymentController extends Controller
         );
     }
 
-    private function processPaymentForRental($rental, $amount, $paymentType, $paymentDate, $frontendAdvanceDays = null, $orNumber = null)
+    private function processPaymentForRental($rental, $amount, $paymentType, $paymentDate, $frontendAdvanceDays = null, $orNumber = null, $electricityAmount = 0)
     {
         // Check if rental is unoccupied before processing payment
         if ($rental->status === 'unoccupied') {
@@ -937,6 +969,7 @@ class VendorPaymentController extends Controller
             'vendor_id' => $rental->vendor_id,
             'payment_type' => $paymentType,
             'amount' => $amount,
+            'electricity_amount' => $electricityAmount,
             'or_number' => $orNumber,
             'payment_date' => $paymentDate,
             'missed_days' => $missedDaysPaid,
@@ -1582,6 +1615,8 @@ class VendorPaymentController extends Controller
             'amounts.*' => 'required|numeric|min:0.01',
             'payment_types' => 'required|array',
             'payment_types.*' => 'required|in:partial,fully paid,advance,daily',
+            'electricity_amounts' => 'nullable|array',
+            'electricity_amounts.*' => 'nullable|numeric|min:0|max:99999999.99',
             'advance_days' => 'nullable|array',
             'advance_days.*' => 'nullable|integer|min:0',
             'or_number' => 'required|string|max:50',
@@ -1599,6 +1634,7 @@ class VendorPaymentController extends Controller
             $vendor = VendorDetails::whereKey($vendor->id)->lockForUpdate()->firstOrFail();
             $rentalIds = $request->input('rental_ids');
             $amounts = $request->input('amounts');
+            $electricityAmounts = array_values($request->input('electricity_amounts') ?? []);
             $paymentTypes = $request->input('payment_types');
             $advanceDays = $request->input('advance_days', []);
             $orNumber = $request->input('or_number');
@@ -1607,7 +1643,9 @@ class VendorPaymentController extends Controller
             $now = now();
             $results = [];
 
-            if (count($rentalIds) !== count($amounts) || count($rentalIds) !== count($paymentTypes)) {
+            if (count($rentalIds) !== count($amounts)
+                || count($rentalIds) !== count($paymentTypes)
+                || ($electricityAmounts !== [] && count($rentalIds) !== count($electricityAmounts))) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Each selected stall must have exactly one payment amount and payment type.',
@@ -1745,6 +1783,7 @@ class VendorPaymentController extends Controller
             foreach ($rentalIds as $index => $rentalId) {
                 $amount = $amounts[$index];
                 $paymentType = $paymentTypes[$index];
+                $electricityAmount = $electricityAmounts[$index] ?? 0;
                 $frontendAdvanceDays = isset($advanceDays[$index]) ? $advanceDays[$index] : null;
 
                 $rental = $vendorRentalsById->get($rentalId);
@@ -1784,6 +1823,7 @@ class VendorPaymentController extends Controller
                     'vendor_id' => $rental->vendor_id,
                     'payment_type' => $paymentType,
                     'amount' => $amount,
+                    'electricity_amount' => $electricityAmount,
                     'or_number' => $orNumber,
                     'payment_date' => $paymentDate,
                     'missed_days' => 0, // Deposit consumption doesn't cover missed days

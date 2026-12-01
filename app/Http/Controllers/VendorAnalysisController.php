@@ -172,7 +172,9 @@ class VendorAnalysisController extends Controller
             ];
 
             // Get monthly payments for the specified year
-            $monthlyPayments = $this->getMonthlyPayments($vendorId, $targetYear);
+            $paymentTotals = $this->getMonthlyPayments($vendorId, $targetYear);
+            $monthlyPayments = $paymentTotals['rent'];
+            $monthlyElectricityPayments = $paymentTotals['electricity'];
             
             // Get section-specific payment breakdown
             $sectionBreakdown = $this->getSectionBreakdown($vendorId, $targetYear);
@@ -192,6 +194,7 @@ class VendorAnalysisController extends Controller
             
             foreach ($months as $index => $month) {
                 $payment = $monthlyPayments[$index] ?? 0;
+                $electricityPaid = $monthlyElectricityPayments[$index] ?? 0;
                 
                 // Calculate monthly rate using day-by-day approach for accurate proration
                 $monthlyRateForMonth = 0;
@@ -292,6 +295,7 @@ class VendorAnalysisController extends Controller
                 $monthlyBalances[] = [
                     'month' => $month,
                     'payment' => (float) $formattedPayment,
+                    'electricity_paid' => (float) number_format($electricityPaid, 2, '.', ''),
                     'balance' => (float) $formattedBalance,
                     'deposit' => (float) $formattedDeposit,
                     'monthly_rate' => (float) $formattedMonthlyRate // Include the dynamic monthly rate for this specific month
@@ -309,6 +313,7 @@ class VendorAnalysisController extends Controller
                 'section_breakdown' => $sectionBreakdown,
                 'yearly_totals' => [
                     'total_payments' => (float) number_format(array_sum($monthlyPayments), 2, '.', ''),
+                    'total_electricity_paid' => (float) number_format(array_sum($monthlyElectricityPayments), 2, '.', ''),
                     'total_balance' => (float) number_format(array_sum(array_column($monthlyBalances, 'balance')), 2, '.', '') // Use dynamic balances
                 ]
             ];
@@ -340,11 +345,16 @@ class VendorAnalysisController extends Controller
             });
 
         $monthlyPayments = [];
+        $monthlyElectricityPayments = [];
         for ($i = 0; $i < 12; $i++) {
             $monthlyPayments[$i] = $payments->get($i, collect())->sum('amount');
+            $monthlyElectricityPayments[$i] = $payments->get($i, collect())->sum('electricity_amount');
         }
 
-        return $monthlyPayments;
+        return [
+            'rent' => $monthlyPayments,
+            'electricity' => $monthlyElectricityPayments,
+        ];
     }
 
     private function getSectionBreakdown($vendorId, $year = null)
@@ -485,8 +495,10 @@ class VendorAnalysisController extends Controller
             
             // Get all payments for this section
             $sectionMonthlyPayments = [];
+            $sectionMonthlyElectricityPayments = [];
             for ($i = 0; $i < 12; $i++) {
                 $sectionMonthlyPayments[$i] = 0;
+                $sectionMonthlyElectricityPayments[$i] = 0;
             }
             
             // Sum payments across all rentals in this section
@@ -502,7 +514,9 @@ class VendorAnalysisController extends Controller
                     
                     for ($i = 0; $i < 12; $i++) {
                         $monthPayment = $rentalPayments->get($i, collect())->sum('amount');
+                        $monthElectricityPayment = $rentalPayments->get($i, collect())->sum('electricity_amount');
                         $sectionMonthlyPayments[$i] += $monthPayment;
+                        $sectionMonthlyElectricityPayments[$i] += $monthElectricityPayment;
 
                         $stallKey = strtolower(trim((string) $rental->stall->stall_number));
                         if (isset($stallBalanceData[$stallKey])) {
@@ -608,6 +622,7 @@ class VendorAnalysisController extends Controller
                 $sectionData['monthly_breakdown'][] = [
                     'month' => $month,
                     'payment' => (float) $formattedPayment,
+                    'electricity_paid' => (float) number_format($sectionMonthlyElectricityPayments[$index] ?? 0, 2, '.', ''),
                     'balance' => (float) $formattedBalance,
                     'deposit' => (float) $formattedDeposit,
                     'monthly_rate' => (float) $formattedMonthlyRate
@@ -816,7 +831,8 @@ class VendorAnalysisController extends Controller
                     'date' => $date,
                     'month' => $monthName,
                     'or_numbers' => [],
-                    'total_amount' => 0
+                    'total_amount' => 0,
+                    'total_electricity_amount' => 0,
                 ];
             }
             
@@ -828,6 +844,7 @@ class VendorAnalysisController extends Controller
             
             // Sum the amount
             $groupedPayments[$date]['total_amount'] += $payment->amount;
+            $groupedPayments[$date]['total_electricity_amount'] += $payment->electricity_amount;
         }
 
         // Group payments by month and create the structure for the table
@@ -847,7 +864,8 @@ class VendorAnalysisController extends Controller
                         'no' => $index + 1,
                         'date' => $payment['date'],
                         'or_no' => $combinedOrNumber,
-                        'amount' => (float) number_format($payment['total_amount'], 2, '.', '')
+                        'amount' => (float) number_format($payment['total_amount'], 2, '.', ''),
+                        'electricity_amount' => (float) number_format($payment['total_electricity_amount'], 2, '.', '')
                     ];
                 }, array_values($monthPayments), array_keys(array_values($monthPayments)))
             ];
