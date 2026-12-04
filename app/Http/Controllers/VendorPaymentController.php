@@ -74,7 +74,7 @@ class VendorPaymentController extends Controller
                                 'payment_date',
                                 'status',
                                 'amount'
-                            )->whereBetween('payment_date', [$yearStart, $yearEnd]);
+                            )->with('allocations')->whereBetween('payment_date', [$yearStart, $yearEnd]);
                         },
                     ]);
                 },
@@ -187,11 +187,17 @@ class VendorPaymentController extends Controller
      */
     public function getPaymentHistory($vendorId)
     {
-        $vendor = VendorDetails::with(['rented.stall.section', 'rented.payments'])
-            ->findOrFail($vendorId);
-
-        $payments = $vendor->rented->flatMap(function ($rental) {
-            return $rental->payments->map(function ($payment) use ($rental) {
+        $vendor = VendorDetails::findOrFail($vendorId);
+        $payments = Payments::with(['rented.stall.section'])
+            ->where(function ($query) use ($vendor) {
+                $query->where('vendor_id', $vendor->id)
+                    ->orWhereHas('rented', function ($rentalQuery) use ($vendor) {
+                        $rentalQuery->where('vendor_id', $vendor->id);
+                    });
+            })
+            ->orderByDesc('payment_date')
+            ->get()
+            ->map(function ($payment) {
                 return [
                     'id' => $payment->id,
                     'payment_date' => $payment->payment_date,
@@ -201,12 +207,11 @@ class VendorPaymentController extends Controller
                     'missed_days' => $payment->missed_days,
                     'advance_days' => $payment->advance_days,
                     'status' => $payment->status,
-                    'stall_number' => $rental->stall->stall_number,
-                    'section_name' => $rental->stall->section->name ?? 'N/A',
-                    'daily_rent' => $rental->daily_rent,
+                    'stall_number' => $payment->rented?->stall?->stall_number ?? 'N/A',
+                    'section_name' => $payment->rented?->stall?->section?->name ?? 'N/A',
+                    'daily_rent' => $payment->rented?->daily_rent ?? 0,
                 ];
             });
-        })->sortByDesc('payment_date')->values();
 
         return response()->json([
             'success' => true,
@@ -231,7 +236,7 @@ class VendorPaymentController extends Controller
             'rental_ids' => 'required|array',
             'rental_ids.*' => 'exists:rented,id',
             'amounts' => 'required|array',
-            'amounts.*' => 'required|numeric|min:1',
+            'amounts.*' => 'required|numeric|min:0|max:99999999.99',
             'electricity_amounts' => 'nullable|array',
             'electricity_amounts.*' => 'nullable|numeric|min:0|max:99999999.99',
             'payment_types' => 'required|array',
@@ -264,6 +269,17 @@ class VendorPaymentController extends Controller
                 'success' => false,
                 'message' => 'Each selected stall must have matching payment details.',
             ], 422);
+        }
+
+        foreach ($rentalIds as $index => $rentalId) {
+            $amount = (float) $amounts[$index];
+            $electricityAmount = (float) ($electricityAmounts[$index] ?? 0);
+
+            if ($amount + $electricityAmount < 1) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    "amounts.{$index}" => 'Rent and electricity must total at least 1.',
+                ]);
+            }
         }
 
         foreach ($rentalIds as $index => $rentalId) {
@@ -332,9 +348,20 @@ class VendorPaymentController extends Controller
             'payments' => 'required|array|min:1',
             'payments.*.payment_date' => 'required|date_format:Y-m-d|before_or_equal:today',
             'payments.*.or_number' => 'required|string|max:50',
-            'payments.*.amount' => 'required|numeric|min:0.01|max:99999999.99',
+            'payments.*.amount' => 'required|numeric|min:0|max:99999999.99',
             'payments.*.electricity_amount' => 'nullable|numeric|min:0|max:99999999.99',
         ]);
+
+        foreach ($request->input('payments') as $index => $payment) {
+            $amount = (float) ($payment['amount'] ?? 0);
+            $electricityAmount = (float) ($payment['electricity_amount'] ?? 0);
+
+            if ($amount + $electricityAmount < 1) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    "payments.{$index}.amount" => 'Rent and electricity must total at least 1.',
+                ]);
+            }
+        }
 
         if (! auth()->check()) {
             abort(403, 'You are not authorized to create vendor payments.');
@@ -488,14 +515,14 @@ class VendorPaymentController extends Controller
                 'payment_date' => $payment->payment_date,
                 'vendor_name' => $payment->vendor->first_name.' '.$payment->vendor->last_name,
                 'vendor_contact' => $payment->vendor->contact_number,
-                'stall_number' => $payment->rented->stall->stall_number,
-                'section_name' => $payment->rented->stall->section->name ?? 'N/A',
+                'stall_number' => $payment->rented?->stall?->stall_number ?? 'N/A',
+                'section_name' => $payment->rented?->stall?->section?->name ?? 'N/A',
                 'payment_type' => $payment->payment_type,
                 'amount' => $payment->amount,
                 'missed_days' => $payment->missed_days,
                 'advance_days' => $payment->advance_days,
-                'daily_rent' => $payment->rented->daily_rent,
-                'monthly_rent' => $payment->rented->monthly_rent,
+                'daily_rent' => $payment->rented?->daily_rent ?? 0,
+                'monthly_rent' => $payment->rented?->monthly_rent ?? 0,
             ];
         });
 
@@ -506,6 +533,7 @@ class VendorPaymentController extends Controller
             'partial_payments' => $payments->where('payment_type', 'partial')->count(),
             'fully_paid_payments' => $payments->where('payment_type', 'fully paid')->count(),
             'advance_payments' => $payments->where('payment_type', 'advance')->count(),
+            'unapplied_payments' => $payments->where('payment_type', 'unapplied')->count(),
             'total_missed_days_covered' => $payments->sum('missed_days'),
             'total_advance_days' => $payments->sum('advance_days'),
             'date_range' => [
@@ -581,14 +609,14 @@ class VendorPaymentController extends Controller
                 'payment_date' => $payment->payment_date,
                 'vendor_name' => $payment->vendor->first_name.' '.$payment->vendor->last_name,
                 'vendor_contact' => $payment->vendor->contact_number,
-                'stall_number' => $payment->rented->stall->stall_number,
-                'section_name' => $payment->rented->stall->section->name ?? 'N/A',
+                'stall_number' => $payment->rented?->stall?->stall_number ?? 'N/A',
+                'section_name' => $payment->rented?->stall?->section?->name ?? 'N/A',
                 'payment_type' => $payment->payment_type,
                 'amount' => $payment->amount,
                 'missed_days' => $payment->missed_days,
                 'advance_days' => $payment->advance_days,
-                'daily_rent' => $payment->rented->daily_rent,
-                'monthly_rent' => $payment->rented->monthly_rent,
+                'daily_rent' => $payment->rented?->daily_rent ?? 0,
+                'monthly_rent' => $payment->rented?->monthly_rent ?? 0,
             ];
         });
 
@@ -599,6 +627,7 @@ class VendorPaymentController extends Controller
             'partial_payments' => $payments->where('payment_type', 'partial')->count(),
             'fully_paid_payments' => $payments->where('payment_type', 'fully paid')->count(),
             'advance_payments' => $payments->where('payment_type', 'advance')->count(),
+            'unapplied_payments' => $payments->where('payment_type', 'unapplied')->count(),
             'total_missed_days_covered' => $payments->sum('missed_days'),
             'total_advance_days' => $payments->sum('advance_days'),
             'average_monthly_collection' => $payments->sum('amount') / 12,
@@ -640,14 +669,14 @@ class VendorPaymentController extends Controller
                 'payment_date' => $payment->payment_date,
                 'vendor_name' => $payment->vendor->first_name.' '.$payment->vendor->last_name,
                 'vendor_contact' => $payment->vendor->contact_number,
-                'stall_number' => $payment->rented->stall->stall_number,
-                'section_name' => $payment->rented->stall->section->name ?? 'N/A',
+                'stall_number' => $payment->rented?->stall?->stall_number ?? 'N/A',
+                'section_name' => $payment->rented?->stall?->section?->name ?? 'N/A',
                 'payment_type' => $payment->payment_type,
                 'amount' => $payment->amount,
                 'missed_days' => $payment->missed_days,
                 'advance_days' => $payment->advance_days,
-                'daily_rent' => $payment->rented->daily_rent,
-                'monthly_rent' => $payment->rented->monthly_rent,
+                'daily_rent' => $payment->rented?->daily_rent ?? 0,
+                'monthly_rent' => $payment->rented?->monthly_rent ?? 0,
             ];
         });
 
@@ -658,6 +687,7 @@ class VendorPaymentController extends Controller
             'partial_payments' => $payments->where('payment_type', 'partial')->count(),
             'fully_paid_payments' => $payments->where('payment_type', 'fully paid')->count(),
             'advance_payments' => $payments->where('payment_type', 'advance')->count(),
+            'unapplied_payments' => $payments->where('payment_type', 'unapplied')->count(),
             'total_missed_days_covered' => $payments->sum('missed_days'),
             'total_advance_days' => $payments->sum('advance_days'),
         ];
@@ -693,14 +723,14 @@ class VendorPaymentController extends Controller
                 'payment_date' => $payment->payment_date,
                 'vendor_name' => $payment->vendor->first_name.' '.$payment->vendor->last_name,
                 'vendor_contact' => $payment->vendor->contact_number,
-                'stall_number' => $payment->rented->stall->stall_number,
-                'section_name' => $payment->rented->stall->section->name ?? 'N/A',
+                'stall_number' => $payment->rented?->stall?->stall_number ?? 'N/A',
+                'section_name' => $payment->rented?->stall?->section?->name ?? 'N/A',
                 'payment_type' => $payment->payment_type,
                 'amount' => $payment->amount,
                 'missed_days' => $payment->missed_days,
                 'advance_days' => $payment->advance_days,
-                'daily_rent' => $payment->rented->daily_rent,
-                'monthly_rent' => $payment->rented->monthly_rent,
+                'daily_rent' => $payment->rented?->daily_rent ?? 0,
+                'monthly_rent' => $payment->rented?->monthly_rent ?? 0,
             ];
         });
 
@@ -711,6 +741,7 @@ class VendorPaymentController extends Controller
             'partial_payments' => $payments->where('payment_type', 'partial')->count(),
             'fully_paid_payments' => $payments->where('payment_type', 'fully paid')->count(),
             'advance_payments' => $payments->where('payment_type', 'advance')->count(),
+            'unapplied_payments' => $payments->where('payment_type', 'unapplied')->count(),
             'total_missed_days_covered' => $payments->sum('missed_days'),
             'total_advance_days' => $payments->sum('advance_days'),
         ];
@@ -748,14 +779,14 @@ class VendorPaymentController extends Controller
                 'payment_date' => $payment->payment_date,
                 'vendor_name' => $payment->vendor->first_name.' '.$payment->vendor->last_name,
                 'vendor_contact' => $payment->vendor->contact_number,
-                'stall_number' => $payment->rented->stall->stall_number,
-                'section_name' => $payment->rented->stall->section->name ?? 'N/A',
+                'stall_number' => $payment->rented?->stall?->stall_number ?? 'N/A',
+                'section_name' => $payment->rented?->stall?->section?->name ?? 'N/A',
                 'payment_type' => $payment->payment_type,
                 'amount' => $payment->amount,
                 'missed_days' => $payment->missed_days,
                 'advance_days' => $payment->advance_days,
-                'daily_rent' => $payment->rented->daily_rent,
-                'monthly_rent' => $payment->rented->monthly_rent,
+                'daily_rent' => $payment->rented?->daily_rent ?? 0,
+                'monthly_rent' => $payment->rented?->monthly_rent ?? 0,
             ];
         });
 
@@ -783,6 +814,7 @@ class VendorPaymentController extends Controller
             'partial_payments' => $payments->where('payment_type', 'partial')->count(),
             'fully_paid_payments' => $payments->where('payment_type', 'fully paid')->count(),
             'advance_payments' => $payments->where('payment_type', 'advance')->count(),
+            'unapplied_payments' => $payments->where('payment_type', 'unapplied')->count(),
             'total_missed_days_covered' => $payments->sum('missed_days'),
             'total_advance_days' => $payments->sum('advance_days'),
             'average_daily_collection' => $payments->sum('amount') / $monthDate->daysInMonth,
@@ -821,6 +853,35 @@ class VendorPaymentController extends Controller
                 'rental_id' => $rental->id,
                 'success' => false,
                 'message' => 'Cannot process payment for unoccupied rental.',
+            ];
+        }
+
+        if ((float) $amount <= 0 && (float) $electricityAmount > 0) {
+            $payment = Payments::create([
+                'rented_id' => $rental->id,
+                'vendor_id' => $rental->vendor_id,
+                'payment_type' => $paymentType,
+                'amount' => 0,
+                'electricity_amount' => $electricityAmount,
+                'or_number' => $orNumber,
+                'payment_date' => $paymentDate,
+                'missed_days' => 0,
+                'advance_days' => 0,
+                'status' => 'collected',
+            ]);
+
+            return [
+                'rental_id' => $rental->id,
+                'success' => true,
+                'message' => 'Electricity payment recorded successfully.',
+                'payment' => $payment,
+                'amount' => 0,
+                'electricity_amount' => $electricityAmount,
+                'or_number' => $orNumber,
+                'missed_days_paid' => 0,
+                'remaining_balance' => $rental->remaining_balance,
+                'advance_days' => 0,
+                'advance_until' => null,
             ];
         }
 
@@ -1012,6 +1073,27 @@ class VendorPaymentController extends Controller
     /**
      * Calculate monthly balances for a specific rental using pre-fetched historical rates (OPTIMIZED VERSION)
      */
+    private function getAmountAppliedToMonth($payment, $year, $month): float
+    {
+        if ($payment->payment_type === 'unapplied') {
+            return 0.0;
+        }
+
+        $allocations = $payment->allocations;
+        if ($allocations->isNotEmpty()) {
+            return (float) $allocations
+                ->where('applied_year', (int) $year)
+                ->where('applied_month', (int) $month)
+                ->sum('amount');
+        }
+
+        $paymentDate = Carbon::parse($payment->payment_date);
+
+        return $paymentDate->year === (int) $year && $paymentDate->month === (int) $month
+            ? (float) $payment->amount
+            : 0.0;
+    }
+
     private function calculateMonthlyBalancesForRentalOptimized($rental, $year)
     {
         $months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1021,17 +1103,37 @@ class VendorPaymentController extends Controller
         $isLeapYear = ($year % 4 == 0 && ($year % 100 != 0 || $year % 400 == 0));
         $daysInMonths = [31, $isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-        // Group collected payments once; the response only needs one source ID per month.
-        $paymentsByMonth = $rental->payments
-            ->where('status', 'collected')
-            ->filter(function ($payment) use ($year) {
-                return \Carbon\Carbon::parse($payment->payment_date)->year == $year;
-            })
-            ->groupBy(function ($payment) {
-                return \Carbon\Carbon::parse($payment->payment_date)->month - 1;
-            });
+        $paymentsByMonth = collect();
+        foreach ($rental->payments->where('status', 'collected') as $payment) {
+            if ($payment->payment_type === 'unapplied') {
+                continue;
+            }
+
+            $allocations = $payment->allocations;
+            if ($allocations->isNotEmpty()) {
+                foreach ($allocations->where('applied_year', $year) as $allocation) {
+                    $monthIndex = (int) $allocation->applied_month - 1;
+                    $paymentsByMonth[$monthIndex] = ($paymentsByMonth[$monthIndex] ?? collect())->push((object) [
+                        'payment_id' => $payment->id,
+                        'amount' => (float) $allocation->amount,
+                    ]);
+                }
+
+                continue;
+            }
+
+            $paymentDate = Carbon::parse($payment->payment_date);
+            if ($paymentDate->year === (int) $year) {
+                $monthIndex = $paymentDate->month - 1;
+                $paymentsByMonth[$monthIndex] = ($paymentsByMonth[$monthIndex] ?? collect())->push((object) [
+                    'payment_id' => $payment->id,
+                    'amount' => (float) $payment->amount,
+                ]);
+            }
+        }
+
         $paymentIdsByMonth = $paymentsByMonth->map(function ($monthPayments) {
-            return $monthPayments->first()->id;
+            return $monthPayments->first()->payment_id;
         });
 
         // Group by month for backward compatibility
@@ -1268,6 +1370,232 @@ class VendorPaymentController extends Controller
         return $daysInMonths[$monthIndex];
     }
 
+    public function getPriorYearBalances(Request $request, $vendorId)
+    {
+        $validated = $request->validate([
+            'year' => 'required|integer|min:1900|max:'.(now()->year - 1),
+        ]);
+        $year = (int) $validated['year'];
+
+        $vendor = VendorDetails::with([
+            'rented' => function ($rentalQuery) {
+                $rentalQuery->with(['stall.section', 'payments.allocations'])->orderBy('id');
+            },
+        ])->findOrFail($vendorId);
+
+        $rentalDetails = [];
+        $monthTotals = array_fill(0, 12, [
+            'monthly_rate' => 0.0,
+            'payment' => 0.0,
+            'balance' => 0.0,
+        ]);
+
+        foreach ($vendor->rented as $rental) {
+            if (! $rental->stall) {
+                continue;
+            }
+
+            $rentalMonthlyBalances = $this->calculateMonthlyBalancesForRentalOptimized($rental, $year);
+            $rentalTotalBalance = 0.0;
+            foreach ($rentalMonthlyBalances as $monthIndex => $monthBalance) {
+                $monthTotals[$monthIndex]['monthly_rate'] += (float) $monthBalance['monthly_rate'];
+                $monthTotals[$monthIndex]['payment'] += (float) $monthBalance['payment'];
+                $monthBalanceAmount = max(0, (float) $monthBalance['balance']);
+                $monthTotals[$monthIndex]['balance'] += $monthBalanceAmount;
+                $rentalTotalBalance += $monthBalanceAmount;
+            }
+
+            $rentalDetails[] = [
+                'rental_id' => $rental->id,
+                'stall_number' => $rental->stall->stall_number,
+                'section_name' => $rental->stall->section?->name ?? 'N/A',
+                'status' => $rental->status,
+                'monthly_balances' => $rentalMonthlyBalances,
+                'total_balance' => round($rentalTotalBalance, 2),
+            ];
+        }
+
+        $months = array_map(function ($monthIndex, $totals) {
+            return [
+                'month_index' => $monthIndex,
+                'month' => ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][$monthIndex],
+                'monthly_rate' => round($totals['monthly_rate'], 2),
+                'payment' => round($totals['payment'], 2),
+                'balance' => round($totals['balance'], 2),
+            ];
+        }, array_keys($monthTotals), array_values($monthTotals));
+
+        return response()->json([
+            'success' => true,
+            'vendor' => [
+                'id' => $vendor->id,
+                'name' => $vendor->first_name.' '.$vendor->last_name,
+            ],
+            'year' => $year,
+            'months' => $months,
+            'total_balance' => round(array_sum(array_column($months, 'balance')), 2),
+            'rentals' => $rentalDetails,
+        ]);
+    }
+
+    public function storePriorYearPayment(Request $request, $vendorId)
+    {
+        $validated = $request->validate([
+            'applied_year' => 'required|integer|min:1900',
+            'rental_ids' => 'required|array|min:1',
+            'rental_ids.*' => 'required|integer|distinct',
+            'or_number' => 'required|string|max:50',
+            'payment_date' => 'required|date|before_or_equal:today',
+            'amount' => 'required|numeric|min:0.01|max:99999999.99',
+        ]);
+
+        $paymentDate = Carbon::parse($validated['payment_date']);
+        $appliedYear = (int) $validated['applied_year'];
+        if ($appliedYear >= $paymentDate->year) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'applied_year' => 'Choose a balance year earlier than the payment date year.',
+            ]);
+        }
+
+        $monthIndexes = range(0, 11);
+        $amountCents = (int) round((float) $validated['amount'] * 100);
+        $rentalIds = array_map('intval', $validated['rental_ids']);
+
+        $paymentResult = DB::transaction(function () use ($vendorId, $validated, $paymentDate, $appliedYear, $monthIndexes, $amountCents, $rentalIds) {
+            $vendor = VendorDetails::findOrFail($vendorId);
+            $rentals = Rented::with(['stall.section', 'payments.allocations'])
+                ->where('vendor_id', $vendor->id)
+                ->whereIn('id', $rentalIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if ($rentals->count() !== count($rentalIds) || $rentals->contains(fn ($rental) => ! $rental->stall)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'rental_ids' => 'Select stalls belonging to this vendor.',
+                ]);
+            }
+
+            $balancesByRental = [];
+            $totalBalanceCents = 0;
+            foreach ($rentals as $rental) {
+                $monthlyBalances = $this->calculateMonthlyBalancesForRentalOptimized($rental, $appliedYear);
+                $balancesByRental[$rental->id] = $monthlyBalances;
+                foreach ($monthIndexes as $monthIndex) {
+                    $totalBalanceCents += (int) round(
+                        max(0, (float) $monthlyBalances[$monthIndex]['balance']) * 100
+                    );
+                }
+            }
+
+            if ($totalBalanceCents === 0) {
+                Payments::create([
+                    'rented_id' => $rentals->count() === 1 ? $rentals->first()->id : null,
+                    'vendor_id' => $vendor->id,
+                    'payment_type' => 'unapplied',
+                    'amount' => number_format($amountCents / 100, 2, '.', ''),
+                    'electricity_amount' => 0,
+                    'or_number' => trim($validated['or_number']),
+                    'payment_date' => $paymentDate->toDateString(),
+                    'missed_days' => 0,
+                    'advance_days' => 0,
+                    'status' => 'collected',
+                ]);
+
+                return [
+                    'unapplied' => true,
+                    'allocations' => [],
+                    'stall_numbers' => $rentals->map(fn ($rental) => $rental->stall->stall_number)->values()->all(),
+                ];
+            }
+
+            if ($amountCents > $totalBalanceCents) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'amount' => 'The payment cannot exceed the selected stalls’ past-year balance.',
+                ]);
+            }
+
+            $remainingCents = $amountCents;
+            $allocationsByRental = [];
+            foreach ($monthIndexes as $monthIndex) {
+                if ($remainingCents <= 0) {
+                    break;
+                }
+
+                foreach ($rentals as $rental) {
+                    if ($remainingCents <= 0) {
+                        break;
+                    }
+
+                    $balanceCents = (int) round(
+                        max(0, (float) $balancesByRental[$rental->id][$monthIndex]['balance']) * 100
+                    );
+                    $allocatedCents = min($remainingCents, $balanceCents);
+                    if ($allocatedCents > 0) {
+                        $allocationsByRental[$rental->id][$monthIndex] = $allocatedCents;
+                        $remainingCents -= $allocatedCents;
+                    }
+                }
+            }
+
+            if ($remainingCents > 0) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'amount' => 'The payment exceeds the outstanding balance for the selected stalls.',
+                ]);
+            }
+
+            $savedAllocations = [];
+            foreach ($allocationsByRental as $rentalId => $monthAllocations) {
+                $rental = $rentals->firstWhere('id', $rentalId);
+                $payment = Payments::create([
+                    'rented_id' => $rental->id,
+                    'vendor_id' => $vendor->id,
+                    'payment_type' => 'partial',
+                    'amount' => number_format(array_sum($monthAllocations) / 100, 2, '.', ''),
+                    'electricity_amount' => 0,
+                    'or_number' => trim($validated['or_number']),
+                    'payment_date' => $paymentDate->toDateString(),
+                    'missed_days' => 0,
+                    'advance_days' => 0,
+                    'status' => 'collected',
+                ]);
+
+                foreach ($monthAllocations as $monthIndex => $allocatedCents) {
+                    $payment->allocations()->create([
+                        'applied_year' => $appliedYear,
+                        'applied_month' => $monthIndex + 1,
+                        'amount' => number_format($allocatedCents / 100, 2, '.', ''),
+                    ]);
+
+                    $savedAllocations[] = [
+                        'stall_number' => $rental->stall->stall_number,
+                        'month' => ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][$monthIndex],
+                        'amount' => number_format($allocatedCents / 100, 2, '.', ''),
+                    ];
+                }
+            }
+
+            return [
+                'unapplied' => false,
+                'allocations' => $savedAllocations,
+                'stall_numbers' => $rentals->map(fn ($rental) => $rental->stall->stall_number)->values()->all(),
+            ];
+        });
+
+        return response()->json([
+            'success' => true,
+            'message' => $paymentResult['unapplied']
+                ? 'Payment recorded as an unallocated collection because no past-year balance was due.'
+                : 'Past-year payment recorded successfully.',
+            'payment_year' => $paymentDate->year,
+            'applied_year' => $appliedYear,
+            'amount' => number_format($amountCents / 100, 2, '.', ''),
+            'unapplied' => $paymentResult['unapplied'],
+            'stall_numbers' => $paymentResult['stall_numbers'],
+            'allocations' => $paymentResult['allocations'],
+        ]);
+    }
+
     /**
      * Calculate aggregate monthly balances for all vendor rentals (same as VendorAnalysisController)
      */
@@ -1441,12 +1769,36 @@ class VendorPaymentController extends Controller
         $targetYear = $year ?? now()->year;
 
         $payments = \App\Models\Payments::where('vendor_id', $vendorId)
-            ->whereYear('payment_date', $targetYear)
             ->whereIn('status', ['paid', 'collected'])
+            ->where('payment_type', '!=', 'unapplied')
+            ->where(function ($query) use ($targetYear) {
+                $query->whereYear('payment_date', $targetYear)
+                    ->orWhereHas('allocations', function ($allocationQuery) use ($targetYear) {
+                        $allocationQuery->where('applied_year', $targetYear);
+                    });
+            })
+            ->with('allocations')
             ->get()
-            ->groupBy(function ($payment) {
-                return $payment->payment_date->format('n') - 1; // 0-based month index
-            });
+            ->flatMap(function ($payment) use ($targetYear) {
+                if ($payment->allocations->isNotEmpty()) {
+                    return $payment->allocations
+                        ->where('applied_year', $targetYear)
+                        ->map(fn ($allocation) => [
+                            'month_index' => (int) $allocation->applied_month - 1,
+                            'amount' => (float) $allocation->amount,
+                        ]);
+                }
+
+                if ($payment->payment_date->year === (int) $targetYear) {
+                    return [[
+                        'month_index' => $payment->payment_date->format('n') - 1,
+                        'amount' => (float) $payment->amount,
+                    ]];
+                }
+
+                return [];
+            })
+            ->groupBy('month_index');
 
         $monthlyPayments = [];
         for ($i = 0; $i < 12; $i++) {
@@ -1533,7 +1885,7 @@ class VendorPaymentController extends Controller
         $results = [];
 
         foreach ($rentalIds as $index => $rentalId) {
-            $rental = Rented::with(['vendor', 'stall', 'payments'])->findOrFail($rentalId);
+            $rental = Rented::with(['vendor', 'stall', 'payments.allocations'])->findOrFail($rentalId);
 
             if ($rental->vendor_id !== $vendor->id) {
                 $results[] = [
@@ -1552,14 +1904,8 @@ class VendorPaymentController extends Controller
 
                 // Get payments for this specific month using collection filtering
                 $monthlyPayment = $rental->payments
-                    ->filter(function ($payment) use ($currentYear, $targetMonth) {
-                        $paymentDate = \Carbon\Carbon::parse($payment->payment_date);
-
-                        return $payment->status === 'collected' &&
-                               $paymentDate->year == $currentYear &&
-                               $paymentDate->month == $targetMonth;
-                    })
-                    ->sum('amount');
+                    ->where('status', 'collected')
+                    ->sum(fn ($payment) => $this->getAmountAppliedToMonth($payment, $currentYear, $targetMonth));
 
                 // Calculate monthly rate using the same sophisticated logic as VendorAnalysisController
                 $monthlyRate = $this->calculateMonthlyRateForRentalInMonth($rental, $currentYear, $targetMonth, $this->getDaysInMonth($currentYear, $monthIndex));

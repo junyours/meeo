@@ -1,16 +1,16 @@
 <?php
 
 use App\Http\Controllers\ActivitySalesReportController;
-use App\Http\Controllers\AdminController;
 use App\Http\Controllers\Admin\CollectorAccountController;
 use App\Http\Controllers\Admin\DailyCollectionOverviewController;
+use App\Http\Controllers\AdminController;
 use App\Http\Controllers\AdminProfileController;
-use App\Http\Controllers\AvailableStallController;
 use App\Http\Controllers\Api\AvailableProductsController;
 use App\Http\Controllers\Api\CategoryController;
 use App\Http\Controllers\Api\MarketProductController;
 use App\Http\Controllers\AreaController;
 use App\Http\Controllers\Auth\LoginController;
+use App\Http\Controllers\AvailableStallController;
 use App\Http\Controllers\CashTicketTypeController;
 use App\Http\Controllers\CertificateController;
 use App\Http\Controllers\DepartmentCollectionController;
@@ -23,16 +23,17 @@ use App\Http\Controllers\MarketLayoutController;
 use App\Http\Controllers\MarketOpenSpaceController;
 use App\Http\Controllers\Mobile\MobileAuthController;
 use App\Http\Controllers\Mobile\MobileCollectorController;
-use App\Http\Controllers\Mobile\MobileVendorBalancesController;
 use App\Http\Controllers\Mobile\MobileSlaughterCollectorController;
+use App\Http\Controllers\Mobile\MobileVendorBalancesController;
 use App\Http\Controllers\OfficeActivitiesController;
 use App\Http\Controllers\PaymentManagementController;
 use App\Http\Controllers\PaymentMonitoringController;
 use App\Http\Controllers\RentalReportController;
 use App\Http\Controllers\SectionController;
-use App\Http\Controllers\Staff\DailyCollectionOverviewController as StaffDailyCollectionOverviewController;
-use App\Http\Controllers\Staff\AnimalManagementController as StaffAnimalManagementController;
 use App\Http\Controllers\SlaughterhouseCollectionController;
+use App\Http\Controllers\Staff\AnimalManagementController as StaffAnimalManagementController;
+use App\Http\Controllers\Staff\DailyCollectionOverviewController as StaffDailyCollectionOverviewController;
+use App\Http\Controllers\StaffVendorMonthlyBalanceReportController;
 use App\Http\Controllers\StallController;
 use App\Http\Controllers\StallRateHistoryController;
 use App\Http\Controllers\TargetCollectionController;
@@ -40,10 +41,10 @@ use App\Http\Controllers\VendorAnalysisController;
 use App\Http\Controllers\VendorController;
 use App\Http\Controllers\VendorManagementController;
 use App\Http\Controllers\VendorMonthlyBalanceReportController;
-use App\Http\Controllers\VendorQrCodeController;
+use App\Http\Controllers\VendorOtherPaymentController;
 use App\Http\Controllers\VendorPaymentCalendarController;
 use App\Http\Controllers\VendorPaymentController;
-use App\Http\Controllers\VendorOtherPaymentController;
+use App\Http\Controllers\VendorQrCodeController;
 use App\Http\Controllers\WharfPaymentController;
 use Illuminate\Support\Facades\Route;
 
@@ -253,6 +254,8 @@ Route::middleware('auth:sanctum')->prefix('vendor-payments')->group(function () 
     Route::post('/bulk/{vendorId}', [VendorPaymentController::class, 'bulkPayment']);
     Route::post('/multiple', [VendorPaymentController::class, 'storeMultiplePayments']);
     Route::post('/selected-months/{vendorId}', [VendorPaymentController::class, 'processSelectedMonthsPayment']);
+    Route::get('/prior-year-balances/{vendorId}', [VendorPaymentController::class, 'getPriorYearBalances']);
+    Route::post('/prior-year-payments/{vendorId}', [VendorPaymentController::class, 'storePriorYearPayment']);
     Route::post('/consume-deposit/{vendorId}', [VendorPaymentController::class, 'consumeDeposit']);
     Route::get('/market-collection-report', [VendorPaymentController::class, 'getMarketCollectionReport']);
     
@@ -402,6 +405,11 @@ Route::middleware('auth:sanctum')->get(
     [VendorMonthlyBalanceReportController::class, 'index']
 );
 
+
+Route::middleware('auth:sanctum')->get(
+    '/staff-vendor-monthly-balances',
+    [StaffVendorMonthlyBalanceReportController::class, 'index']
+);
 
 
 // 📈 Stall Rate History Routes

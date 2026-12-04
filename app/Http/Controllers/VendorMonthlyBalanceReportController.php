@@ -47,9 +47,16 @@ class VendorMonthlyBalanceReportController extends Controller
 
         $paymentsByVendor = Payments::query()
             ->whereIn('vendor_id', $vendorIds)
-            ->whereYear('payment_date', $year)
             ->whereIn('status', ['paid', 'collected'])
-            ->get(['vendor_id', 'payment_date', 'amount'])
+            ->where('payment_type', '!=', 'unapplied')
+            ->where(function ($query) use ($year) {
+                $query->whereYear('payment_date', $year)
+                    ->orWhereHas('allocations', function ($allocationQuery) use ($year) {
+                        $allocationQuery->where('applied_year', $year);
+                    });
+            })
+            ->with('allocations')
+            ->get(['id', 'vendor_id', 'payment_date', 'amount', 'payment_type'])
             ->groupBy('vendor_id');
 
         $reportRows = $vendors->map(function (VendorDetails $vendor) use ($year, $rentalsByVendor, $paymentsByVendor) {
@@ -89,9 +96,24 @@ class VendorMonthlyBalanceReportController extends Controller
             11 => 'nov',
             12 => 'dec',
         ];
-        $paymentsByMonth = $payments->groupBy(
-            fn (Payments $payment) => $payment->payment_date->month
-        );
+        $paymentsByMonth = array_fill(1, 12, 0.0);
+        foreach ($payments as $payment) {
+            $allocations = $payment->allocations;
+            if ($allocations->isNotEmpty()) {
+                foreach ($allocations->where('applied_year', $year) as $allocation) {
+                    $month = (int) $allocation->applied_month;
+                    if ($month >= 1 && $month <= 12) {
+                        $paymentsByMonth[$month] += (float) $allocation->amount;
+                    }
+                }
+
+                continue;
+            }
+
+            if ($payment->payment_date->year === $year) {
+                $paymentsByMonth[$payment->payment_date->month] += (float) $payment->amount;
+            }
+        }
         $balances = [];
 
         foreach ($months as $monthNumber => $key) {
@@ -124,10 +146,7 @@ class VendorMonthlyBalanceReportController extends Controller
                 }
             }
 
-            $payment = (float) $paymentsByMonth->get(
-                $monthStart->month,
-                collect()
-            )->sum('amount');
+            $payment = $paymentsByMonth[$monthStart->month];
             $balances[$key] = round(max(0, $monthlyRate - $payment), 2);
         }
 

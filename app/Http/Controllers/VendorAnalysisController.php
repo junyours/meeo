@@ -8,6 +8,7 @@ use App\Models\Sections;
 use App\Models\Stalls;
 use App\Models\VendorDetails;
 use App\Services\StallRateHistoryService;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -337,23 +338,58 @@ class VendorAnalysisController extends Controller
         $targetYear = $year ?? now()->year;
         
         $payments = Payments::where('vendor_id', $vendorId)
-            ->whereYear('payment_date', $targetYear)
             ->whereIn('status', ['paid', 'collected'])
-            ->get()
-            ->groupBy(function ($payment) {
-                return $payment->payment_date->format('n') - 1; // 0-based month index
-            });
+            ->where('payment_type', '!=', 'unapplied')
+            ->where(function ($query) use ($targetYear) {
+                $query->whereYear('payment_date', $targetYear)
+                    ->orWhereHas('allocations', function ($allocationQuery) use ($targetYear) {
+                        $allocationQuery->where('applied_year', $targetYear);
+                    });
+            })
+            ->with('allocations')
+            ->get();
 
-        $monthlyPayments = [];
-        $monthlyElectricityPayments = [];
-        for ($i = 0; $i < 12; $i++) {
-            $monthlyPayments[$i] = $payments->get($i, collect())->sum('amount');
-            $monthlyElectricityPayments[$i] = $payments->get($i, collect())->sum('electricity_amount');
+        return $this->getPaymentTotalsByAppliedPeriod($payments, $targetYear);
+    }
+
+    private function getPaymentTotalsByAppliedPeriod($payments, $targetYear)
+    {
+        $rent = array_fill(0, 12, 0.0);
+        $electricity = array_fill(0, 12, 0.0);
+
+        foreach ($payments as $payment) {
+            if (! in_array($payment->status, ['paid', 'collected'], true)
+                || $payment->payment_type === 'unapplied') {
+                continue;
+            }
+
+            $paymentDate = Carbon::parse($payment->payment_date);
+            $allocations = $payment->allocations;
+
+            if ($allocations->isNotEmpty()) {
+                foreach ($allocations->where('applied_year', (int) $targetYear) as $allocation) {
+                    $monthIndex = (int) $allocation->applied_month - 1;
+                    if ($monthIndex >= 0 && $monthIndex < 12) {
+                        $rent[$monthIndex] += (float) $allocation->amount;
+                    }
+                }
+
+                if ($paymentDate->year === (int) $targetYear) {
+                    $electricity[$paymentDate->month - 1] += (float) $payment->electricity_amount;
+                }
+
+                continue;
+            }
+
+            if ($paymentDate->year === (int) $targetYear) {
+                $rent[$paymentDate->month - 1] += (float) $payment->amount;
+                $electricity[$paymentDate->month - 1] += (float) $payment->electricity_amount;
+            }
         }
 
         return [
-            'rent' => $monthlyPayments,
-            'electricity' => $monthlyElectricityPayments,
+            'rent' => $rent,
+            'electricity' => $electricity,
         ];
     }
 
@@ -367,7 +403,7 @@ class VendorAnalysisController extends Controller
         $daysInMonths = [31, $isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
         
         // Get all rented stalls for this vendor with their sections and payments
-        $rentedStalls = Rented::with(['stall.section', 'payments'])
+        $rentedStalls = Rented::with(['stall.section', 'payments.allocations'])
             ->where('vendor_id', $vendorId)
             ->where(function($query) use ($targetYear) {
                 // Include currently active rentals
@@ -504,17 +540,11 @@ class VendorAnalysisController extends Controller
             // Sum payments across all rentals in this section
             foreach ($rentedStalls as $rental) {
                 if ($rental->stall->section->id == $sectionId) {
-                    $rentalPayments = $rental->payments()
-                        ->whereYear('payment_date', $targetYear)
-                        ->whereIn('status', ['paid', 'collected'])
-                        ->get()
-                        ->groupBy(function ($payment) {
-                            return $payment->payment_date->format('n') - 1;
-                        });
+                    $rentalPayments = $this->getPaymentTotalsByAppliedPeriod($rental->payments, $targetYear);
                     
                     for ($i = 0; $i < 12; $i++) {
-                        $monthPayment = $rentalPayments->get($i, collect())->sum('amount');
-                        $monthElectricityPayment = $rentalPayments->get($i, collect())->sum('electricity_amount');
+                        $monthPayment = $rentalPayments['rent'][$i];
+                        $monthElectricityPayment = $rentalPayments['electricity'][$i];
                         $sectionMonthlyPayments[$i] += $monthPayment;
                         $sectionMonthlyElectricityPayments[$i] += $monthElectricityPayment;
 

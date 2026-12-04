@@ -1,0 +1,164 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\User;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+class VendorMonthlyBalanceReportTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config([
+            'database.default' => 'sqlite',
+            'database.connections.sqlite.database' => ':memory:',
+        ]);
+        DB::purge('sqlite');
+
+        Schema::create('vendor_details', function (Blueprint $table) {
+            $table->id();
+            $table->string('first_name');
+            $table->string('middle_name')->nullable();
+            $table->string('last_name');
+            $table->string('status')->default('active');
+            $table->softDeletes();
+            $table->timestamps();
+        });
+
+        Schema::create('section', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('rate_type')->default('per_sqm');
+            $table->decimal('monthly_rate')->nullable();
+            $table->decimal('daily_rate')->nullable();
+            $table->softDeletes();
+            $table->timestamps();
+        });
+
+        Schema::create('stall', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('section_id');
+            $table->string('stall_number');
+            $table->decimal('daily_rate')->nullable();
+            $table->decimal('monthly_rate')->nullable();
+            $table->decimal('annual_rate')->nullable();
+            $table->boolean('is_monthly')->default(false);
+            $table->softDeletes();
+            $table->timestamps();
+        });
+
+        Schema::create('rented', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('vendor_id');
+            $table->unsignedBigInteger('stall_id');
+            $table->decimal('daily_rent')->nullable();
+            $table->decimal('monthly_rent')->nullable();
+            $table->string('status');
+            $table->timestamps();
+        });
+
+        Schema::create('payments', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('vendor_id');
+            $table->unsignedBigInteger('rented_id')->nullable();
+            $table->string('payment_type')->nullable();
+            $table->decimal('amount', 10, 2);
+            $table->date('payment_date');
+            $table->string('status');
+            $table->timestamps();
+        });
+
+        Schema::create('payment_allocations', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('payment_id');
+            $table->unsignedSmallInteger('applied_year');
+            $table->unsignedTinyInteger('applied_month');
+            $table->decimal('amount', 10, 2);
+            $table->timestamps();
+        });
+
+        Schema::create('stall_rate_histories', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('stall_id');
+            $table->decimal('daily_rate')->nullable();
+            $table->decimal('monthly_rate')->nullable();
+            $table->decimal('annual_rate')->nullable();
+            $table->date('effective_from');
+            $table->timestamps();
+        });
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+
+        parent::tearDown();
+    }
+
+    public function test_report_subtracts_a_payment_from_its_allocated_past_year_month(): void
+    {
+        Sanctum::actingAs(new User);
+        Carbon::setTestNow('2026-12-04 10:00:00');
+
+        $vendorId = DB::table('vendor_details')->insertGetId([
+            'first_name' => 'Test',
+            'middle_name' => '',
+            'last_name' => 'Vendor',
+            'status' => 'active',
+            'created_at' => '2025-01-01 00:00:00',
+            'updated_at' => '2025-01-01 00:00:00',
+        ]);
+        $sectionId = DB::table('section')->insertGetId([
+            'name' => 'Test Section',
+            'rate_type' => 'per_sqm',
+            'created_at' => '2025-01-01 00:00:00',
+            'updated_at' => '2025-01-01 00:00:00',
+        ]);
+        $stallId = DB::table('stall')->insertGetId([
+            'section_id' => $sectionId,
+            'stall_number' => '1',
+            'daily_rate' => 10,
+            'is_monthly' => false,
+            'created_at' => '2025-01-01 00:00:00',
+            'updated_at' => '2025-01-01 00:00:00',
+        ]);
+        $rentalId = DB::table('rented')->insertGetId([
+            'vendor_id' => $vendorId,
+            'stall_id' => $stallId,
+            'daily_rent' => 10,
+            'status' => 'occupied',
+            'created_at' => '2025-01-01 00:00:00',
+            'updated_at' => '2025-01-01 00:00:00',
+        ]);
+        $paymentId = DB::table('payments')->insertGetId([
+            'vendor_id' => $vendorId,
+            'rented_id' => $rentalId,
+            'payment_type' => 'partial',
+            'amount' => 100,
+            'payment_date' => '2026-02-15',
+            'status' => 'collected',
+            'created_at' => '2026-02-15 00:00:00',
+            'updated_at' => '2026-02-15 00:00:00',
+        ]);
+        DB::table('payment_allocations')->insert([
+            'payment_id' => $paymentId,
+            'applied_year' => 2025,
+            'applied_month' => 1,
+            'amount' => 100,
+            'created_at' => '2026-02-15 00:00:00',
+            'updated_at' => '2026-02-15 00:00:00',
+        ]);
+
+        $this->getJson('/api/vendor-monthly-balances?year=2025')
+            ->assertOk()
+            ->assertJsonPath('vendors.0.jan', 210)
+            ->assertJsonPath('vendors.0.feb', 280);
+    }
+}
