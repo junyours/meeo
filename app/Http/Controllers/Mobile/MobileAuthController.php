@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class MobileAuthController extends Controller
 {
@@ -62,6 +64,60 @@ class MobileAuthController extends Controller
     public function profile(Request $request)
     {
         $user = $request->user();
+
+        return response()->json([
+            'user' => [
+                'id' => $user->id,
+                'username' => $user->username,
+                'email' => $user->email,
+                'role' => $user->role,
+            ],
+        ]);
+    }
+
+    public function updateProfile(Request $request)
+    {
+        $user = $request->user();
+        abort_unless(
+            in_array(strtolower((string) $user->role), [
+                'collector',
+                'incharge_collector',
+                'main_collector',
+                'slaughter_collector',
+            ], true),
+            403,
+            'Mobile collector access is required.'
+        );
+
+        $validated = $request->validate([
+            'username' => [
+                'sometimes',
+                'required',
+                'string',
+                'min:3',
+                'max:20',
+                Rule::unique('users', 'username')->ignore($user->id),
+            ],
+            'current_password' => ['required_with:new_password', 'string'],
+            'new_password' => ['sometimes', 'required', 'string', 'min:8'],
+        ]);
+
+        if (
+            isset($validated['new_password'])
+            && ! Hash::check($validated['current_password'], $user->password)
+        ) {
+            throw ValidationException::withMessages([
+                'current_password' => ['The current password is incorrect.'],
+            ]);
+        }
+
+        if (array_key_exists('username', $validated)) {
+            $user->username = $validated['username'];
+        }
+        if (isset($validated['new_password'])) {
+            $user->password = Hash::make($validated['new_password']);
+        }
+        $user->save();
 
         return response()->json([
             'user' => [

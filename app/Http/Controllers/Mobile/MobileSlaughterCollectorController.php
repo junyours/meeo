@@ -41,6 +41,39 @@ class MobileSlaughterCollectorController extends Controller
         ]);
     }
 
+    public function collections(Request $request)
+    {
+        $this->authorizeSlaughterCollector($request);
+
+        $perPage = min(max((int) $request->input('per_page', 20), 1), 100);
+        $collections = SlaughterhouseCollection::query()
+            ->where('user_id', $request->user()->id)
+            ->orderByDesc('collection_date')
+            ->orderByDesc('created_at')
+            ->withCount('items')
+            ->withSum('items as total_quantity', 'quantity')
+            ->withSum('items as total_kilos', 'total_kilos')
+            ->withSum('items as total_amount', 'total_amount')
+            ->paginate($perPage)
+            ->through(function (SlaughterhouseCollection $collection) {
+                return [
+                    'id' => $collection->id,
+                    'collection_date' => $collection->collection_date,
+                    'or_number' => $collection->or_number,
+                    'customer_name' => $collection->customer_name,
+                    'items_count' => (int) $collection->items_count,
+                    'animal_count' => (int) ($collection->total_quantity ?? 0),
+                    'total_kilos' => (float) ($collection->total_kilos ?? 0),
+                    'grand_total' => (float) ($collection->total_amount ?? 0),
+                ];
+            });
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $collections,
+        ]);
+    }
+
     public function store(Request $request)
     {
         $this->authorizeSlaughterCollector($request);

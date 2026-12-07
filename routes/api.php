@@ -59,6 +59,7 @@ Route::prefix('mobile')->group(function () {
 
     Route::middleware('auth:sanctum')->group(function () {
         Route::get('/profile', [MobileAuthController::class, 'profile']);
+        Route::put('/profile', [MobileAuthController::class, 'updateProfile']);
         Route::post('/logout', [MobileAuthController::class, 'logout']);
         Route::get('/bootstrap', [MobileCollectorController::class, 'bootstrap']);
         Route::get('/vendors/search', [MobileCollectorController::class, 'search']);
@@ -341,6 +342,7 @@ Route::middleware('auth:sanctum')->prefix('slaughterhouse')->group(function () {
 
 Route::middleware('auth:sanctum')->prefix('mobile/slaughter-collector')->group(function () {
     Route::get('/animals', [MobileSlaughterCollectorController::class, 'animals']);
+    Route::get('/collections', [MobileSlaughterCollectorController::class, 'collections']);
     Route::post('/collections', [MobileSlaughterCollectorController::class, 'store']);
 });
 
