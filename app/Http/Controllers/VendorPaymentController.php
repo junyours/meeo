@@ -1863,87 +1863,158 @@ class VendorPaymentController extends Controller
      */
     public function processSelectedMonthsPayment(Request $request, $vendorId)
     {
-        $vendor = VendorDetails::findOrFail($vendorId);
-
-        $request->validate([
-            'selected_months' => 'required|array',
-            'selected_months.*' => 'integer|min:0|max:11',
-            'rental_ids' => 'required|array',
-            'rental_ids.*' => 'exists:rented,id',
-            'or_number' => 'required|string|max:50|unique:payments,or_number',
-            'payment_date' => 'required|date|before_or_equal:today',
-            'custom_amount' => 'nullable|numeric|min:0',
+        $validated = $request->validate([
+            'applied_year' => ['required', 'integer', 'between:1900,2100'],
+            'selected_months' => ['required', 'array', 'min:1'],
+            'selected_months.*' => ['required', 'integer', 'min:0', 'max:11', 'distinct'],
+            'rental_ids' => ['required', 'array', 'min:1'],
+            'rental_ids.*' => ['required', 'integer', 'distinct', 'exists:rented,id'],
+            'or_number' => ['required', 'string', 'max:50', 'unique:payments,or_number'],
+            'payment_date' => ['required', 'date', 'before_or_equal:today'],
+            'custom_amount' => ['nullable', 'numeric', 'min:0.01', 'max:99999999.99'],
         ]);
 
-        $selectedMonths = $request->input('selected_months');
-        $rentalIds = $request->input('rental_ids');
-        $orNumber = $request->input('or_number');
-        $paymentDate = Carbon::parse($request->input('payment_date'));
-        $customAmount = $request->input('custom_amount'); // Get custom amount
-        $currentYear = $paymentDate->year;
+        $vendor = VendorDetails::findOrFail($vendorId);
+        $appliedYear = (int) $validated['applied_year'];
+        $selectedMonths = collect($validated['selected_months'])
+            ->map(fn ($monthIndex) => (int) $monthIndex)
+            ->sort()
+            ->values()
+            ->all();
+        $rentalIds = array_map('intval', $validated['rental_ids']);
+        $paymentDate = Carbon::parse($validated['payment_date']);
+        $orNumber = trim($validated['or_number']);
+        $customAmount = $validated['custom_amount'] ?? null;
 
-        $results = [];
+        $paymentResult = DB::transaction(function () use (
+            $vendor,
+            $appliedYear,
+            $selectedMonths,
+            $rentalIds,
+            $paymentDate,
+            $orNumber,
+            $customAmount
+        ) {
+            $rentals = Rented::with(['stall.section', 'payments.allocations'])
+                ->where('vendor_id', $vendor->id)
+                ->whereIn('id', $rentalIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
 
-        foreach ($rentalIds as $index => $rentalId) {
-            $rental = Rented::with(['vendor', 'stall', 'payments.allocations'])->findOrFail($rentalId);
-
-            if ($rental->vendor_id !== $vendor->id) {
-                $results[] = [
-                    'rental_id' => $rentalId,
-                    'success' => false,
-                    'message' => 'This rental does not belong to the specified vendor.',
-                ];
-
-                continue;
+            if (
+                $rentals->count() !== count($rentalIds)
+                || $rentals->contains(fn ($rental) => ! $rental->stall || $rental->status === 'unoccupied')
+            ) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'rental_ids' => 'Select occupied stalls belonging to this vendor.',
+                ]);
             }
 
-            // Calculate total balance for selected months using the same logic as VendorAnalysisController
-            $totalSelectedBalance = 0;
+            $balancesByRental = [];
+            $totalBalanceCents = 0;
+            foreach ($rentals as $rental) {
+                $monthlyBalances = $this->calculateMonthlyBalancesForRentalOptimized($rental, $appliedYear);
+                foreach ($selectedMonths as $monthIndex) {
+                    $balanceCents = (int) round(
+                        max(0, (float) ($monthlyBalances[$monthIndex]['balance'] ?? 0)) * 100
+                    );
+                    $balancesByRental[$rental->id][$monthIndex] = $balanceCents;
+                    $totalBalanceCents += $balanceCents;
+                }
+            }
+
+            if ($totalBalanceCents <= 0) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'selected_months' => 'There is no outstanding balance for the selected rent month(s).',
+                ]);
+            }
+
+            $amountCents = $customAmount === null
+                ? $totalBalanceCents
+                : (int) round((float) $customAmount * 100);
+            if ($amountCents <= 0 || $amountCents > $totalBalanceCents) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'custom_amount' => 'The payment must be greater than zero and cannot exceed the selected months’ balance.',
+                ]);
+            }
+
+            $remainingCents = $amountCents;
+            $allocationsByRental = [];
             foreach ($selectedMonths as $monthIndex) {
-                $targetMonth = $monthIndex + 1;
+                foreach ($rentals as $rental) {
+                    if ($remainingCents <= 0) {
+                        break 2;
+                    }
 
-                // Get payments for this specific month using collection filtering
-                $monthlyPayment = $rental->payments
-                    ->where('status', 'collected')
-                    ->sum(fn ($payment) => $this->getAmountAppliedToMonth($payment, $currentYear, $targetMonth));
-
-                // Calculate monthly rate using the same sophisticated logic as VendorAnalysisController
-                $monthlyRate = $this->calculateMonthlyRateForRentalInMonth($rental, $currentYear, $targetMonth, $this->getDaysInMonth($currentYear, $monthIndex));
-
-                // Add to total balance if there's an outstanding balance
-                $balance = max(0, $monthlyRate - $monthlyPayment);
-                $totalSelectedBalance += $balance;
+                    $balanceCents = $balancesByRental[$rental->id][$monthIndex] ?? 0;
+                    $allocatedCents = min($remainingCents, $balanceCents);
+                    if ($allocatedCents > 0) {
+                        $allocationsByRental[$rental->id][$monthIndex] = $allocatedCents;
+                        $remainingCents -= $allocatedCents;
+                    }
+                }
             }
 
-            // Use custom amount if provided, otherwise use calculated total balance
-            $paymentAmount = $customAmount ? floatval($customAmount) : $totalSelectedBalance;
-
-            if ($paymentAmount <= 0) {
-                $results[] = [
-                    'rental_id' => $rentalId,
-                    'success' => false,
-                    'message' => 'Payment amount must be greater than 0.',
-                ];
-
-                continue;
+            if ($remainingCents > 0) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'custom_amount' => 'The payment could not be allocated to the selected rent month(s).',
+                ]);
             }
 
-            // Process the payment for selected months
-            $result = $this->processPaymentForRental($rental, $paymentAmount, 'fully paid', $paymentDate, null, $orNumber);
-            $result['selected_months'] = $selectedMonths;
-            $result['total_balance_paid'] = $totalSelectedBalance;
-            $result['custom_amount_used'] = $customAmount ? true : false;
-            $results[] = $result;
-        }
+            $results = [];
+            foreach ($rentals as $rental) {
+                $monthAllocations = $allocationsByRental[$rental->id] ?? [];
+                if ($monthAllocations === []) {
+                    continue;
+                }
 
-        $successfulPayments = collect($results)->where('success', true);
+                $rentalAmountCents = array_sum($monthAllocations);
+                $result = $this->processPaymentForRental(
+                    $rental,
+                    $rentalAmountCents / 100,
+                    'fully paid',
+                    $paymentDate,
+                    null,
+                    $orNumber
+                );
+                if (! $result['success']) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'rental_ids' => $result['message'],
+                    ]);
+                }
+
+                foreach ($monthAllocations as $monthIndex => $allocatedCents) {
+                    $result['payment']->allocations()->create([
+                        'applied_year' => $appliedYear,
+                        'applied_month' => $monthIndex + 1,
+                        'amount' => number_format($allocatedCents / 100, 2, '.', ''),
+                    ]);
+                }
+
+                $result['selected_months'] = $selectedMonths;
+                $result['applied_year'] = $appliedYear;
+                $result['total_balance_paid'] = number_format($rentalAmountCents / 100, 2, '.', '');
+                $result['custom_amount_used'] = $customAmount !== null;
+                $results[] = $result;
+            }
+
+            return [
+                'results' => $results,
+                'total_balance_cents' => $totalBalanceCents,
+                'amount_cents' => $amountCents,
+            ];
+        });
 
         return response()->json([
             'success' => true,
-            'message' => 'Selected months payment processing completed.',
-            'results' => $results,
+            'message' => 'Payment recorded and applied to the selected rent month(s).',
+            'payment_date' => $paymentDate->toDateString(),
+            'applied_year' => $appliedYear,
             'selected_months' => $selectedMonths,
-            'total_amount' => $successfulPayments->sum('total_balance_paid'),
+            'results' => $paymentResult['results'],
+            'outstanding_balance' => number_format($paymentResult['total_balance_cents'] / 100, 2, '.', ''),
+            'total_amount' => number_format($paymentResult['amount_cents'] / 100, 2, '.', ''),
         ]);
     }
 
